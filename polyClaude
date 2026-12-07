@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# polyClaude — launch Claude Code with one of several saved logins.
+#
+# Each profile is an isolated Claude Code config directory (CLAUDE_CONFIG_DIR),
+# so logins, settings, history and projects never mix. The built-in profile
+# points at your original ~/.claude setup and runs claude untouched.
+#
+# Written for the bash 3.2 that ships with macOS (no associative arrays etc.).
+
+set -euo pipefail
+
+VERSION="1.0.0"
+PROG="polyClaude"
+
+POLY_HOME="${POLYCLAUDE_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/polyclaude}"
+PROFILES_DIR="$POLY_HOME/profiles"
+CONFIGS_DIR="$POLY_HOME/configs"
+LAST_FILE="$POLY_HOME/last"
+KEYCHAIN_SERVICE="polyclaude"
+CLAUDE_BIN="${POLYCLAUDE_CLAUDE_BIN:-claude}"
+
+RESERVED="add new list ls remove rm delete rename mv show info help version login key"
+
+# ---------- output helpers ----------------------------------------------------
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m'; D=$'\033[2m'; R=$'\033[0m'; G=$'\033[32m'; Y=$'\033[33m'; C=$'\033[36m'; RED=$'\033[31m'
+else
+  B=""; D=""; R=""; G=""; Y=""; C=""; RED=""
+fi
+
+die()  { printf '%s%s:%s %s\n' "$RED" "$PROG" "$R" "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*" >&2; }
+ask()  { local __v; printf '%s' "$1" >&2; { IFS= read -r __v </dev/tty; } 2>/dev/null || __v=""; printf '%s' "$__v"; }
+confirm() { local a; a=$(ask "$1 [y/N] "); case "$a" in y|Y|yes|YES) return 0;; *) return 1;; esac; }
+
+# ---------- profile storage ---------------------------------------------------
+# $PROFILES_DIR/<nick>/profile.conf   key=value lines (AUTH, DESCRIPTION, BUILTIN, CONFIG_DIR, CREATED)
+# $CONFIGS_DIR/<id>/                  a profile's CLAUDE_CONFIG_DIR. Kept apart from the
+#                                     nickname because Claude Code ties its Keychain login
+#                                     to this path: renaming a profile must not move it.
+
+conf_get() { # profile key
+  local f="$PROFILES_DIR/$1/profile.conf"
+  [ -f "$f" ] || return 0
+  sed -n "s/^$2=//p" "$f" | head -n1
+}
+
+conf_write() { # profile AUTH DESCRIPTION BUILTIN CONFIG_DIR
+  local dir="$PROFILES_DIR/$1"
+  mkdir -p "$dir"
+  local created; created=$(conf_get "$1" CREATED); [ -n "$created" ] || created=$(date +%Y-%m-%d)
+  {
+    printf 'AUTH=%s\n' "$2"
+    printf 'DESCRIPTION=%s\n' "$(printf '%s' "$3" | tr -d '\n')"
+    printf 'BUILTIN=%s\n' "$4"
+    printf 'CONFIG_DIR=%s\n' "$5"
+    printf 'CREATED=%s\n' "$created"
+  } > "$dir/profile.conf.tmp"
+  mv "$dir/profile.conf.tmp" "$dir/profile.conf"
+}
+
+profile_exists() { [ -f "$PROFILES_DIR/$1/profile.conf" ]; }
+
+list_profiles() { # prints nicknames, one per line, sorted
+  [ -d "$PROFILES_DIR" ] || return 0
+  local d
+  for d in "$PROFILES_DIR"/*/; do
+    [ -f "${d}profile.conf" ] && basename "$d"
+  done | sort -f
+}
+
+config_dir_of() { # profile -> CLAUDE_CONFIG_DIR, or empty for the built-in profile
+  if [ "$(conf_get "$1" BUILTIN)" = "1" ]; then printf ''; else conf_get "$1" CONFIG_DIR; fi
+}
+
+account_of() { # profile -> logged-in account email, if known
+  local cd json
+  cd=$(config_dir_of "$1")
+  if [ -z "$cd" ]; then json="$HOME/.claude.json"; else json="$cd/.claude.json"; fi
+  [ -f "$json" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.oauthAccount.emailAddress // empty' "$json" 2>/dev/null || true
+  else
+    sed -n 's/.*"emailAddress"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$json" | head -n1
+  fi
+}
+
+validate_nick() {
+  local n="$1"
+  [ -n "$n" ] || die "nickname cannot be empty"
+  case "$n" in
+    *[!A-Za-z0-9._-]*) die "nickname '$n' may only contain letters, digits, '.', '_' and '-'";;
+    .*|-*) die "nickname cannot start with '.' or '-'";;
+  esac
+  local r; for r in $RESERVED; do [ "$n" = "$r" ] && die "'$n' is a reserved command name"; done
+  return 0
+}
+
+# Create the built-in profile for the pre-existing ~/.claude setup on first run.
+ensure_init() {
+  mkdir -p "$PROFILES_DIR"
+  chmod 700 "$POLY_HOME" 2>/dev/null || true
+  if [ ! -f "$POLY_HOME/.initialized" ]; then
+    if [ -d "$HOME/.claude" ] || [ -f "$HOME/.claude.json" ]; then
+      conf_write "default" "login" "Original ~/.claude setup" "1" ""
+      info "${D}Registered your existing ~/.claude setup as profile '${B}default${R}${D}' (rename with: $PROG rename default <nick>).${R}"
+    fi
+    touch "$POLY_HOME/.initialized"
+  fi
+}
+
+# ---------- API key storage (macOS Keychain, file fallback elsewhere) ---------
+
+have_keychain() { command -v security >/dev/null 2>&1; }
+
+key_prompt() { # profile -> prints the key
+  local key key2
+  printf 'Paste the Anthropic API key for %s (input hidden): ' "$1" >&2
+  IFS= read -rs key </dev/tty; printf '\n' >&2
+  [ -n "$key" ] || die "no key entered"
+  case "$key" in *[!A-Za-z0-9_-]*) die "that does not look like an API key (unexpected characters)";; esac
+  printf 'Paste it again to confirm: ' >&2
+  IFS= read -rs key2 </dev/tty; printf '\n' >&2
+  [ "$key" = "$key2" ] || die "keys did not match"
+  printf '%s' "$key"
+}
+
+key_save() { # profile key
+  if have_keychain; then
+    # Feed the command through `security -i` on stdin so the key never appears
+    # in the process list as a command-line argument.
+    printf 'add-generic-password -U -s %s -a "%s" -l "polyClaude: %s" -w "%s"\n' \
+      "$KEYCHAIN_SERVICE" "$1" "$1" "$2" | security -i >/dev/null 2>&1 \
+      || die "could not save the key to the Keychain"
+    [ -n "$(key_load "$1")" ] || die "could not save the key to the Keychain"
+    info "${G}API key saved to the macOS Keychain (service '$KEYCHAIN_SERVICE', account '$1').${R}"
+  else
+    local f="$PROFILES_DIR/$1/api_key"
+    ( umask 077; printf '%s' "$2" > "$f" )
+    info "${Y}No Keychain available; API key saved to $f (mode 600).${R}"
+  fi
+}
+
+key_load() { # profile
+  if have_keychain; then
+    security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$1" -w 2>/dev/null || true
+  elif [ -f "$PROFILES_DIR/$1/api_key" ]; then
+    cat "$PROFILES_DIR/$1/api_key"
+  fi
+}
+
+key_delete() { # profile
+  if have_keychain; then
+    security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$1" >/dev/null 2>&1 || true
+  fi
+  rm -f "$PROFILES_DIR/$1/api_key"
+}
+
+# ---------- commands ----------------------------------------------------------
+
+cmd_add() {
+  local nick="" auth="" desc="" desc_set=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --api-key|--apikey) auth="apikey";;
+      --login)            auth="login";;
+      -d|--desc|--description) shift; desc="${1:-}"; desc_set=1;;
+      -h|--help) usage; exit 0;;
+      -*) die "unknown option for add: $1";;
+      *) [ -z "$nick" ] && nick="$1" || die "unexpected argument: $1";;
+    esac
+    shift
+  done
+
+  [ -n "$nick" ] || nick=$(ask "Nickname for the new profile (e.g. work, personal, acme): ")
+  validate_nick "$nick"
+  profile_exists "$nick" && die "profile '$nick' already exists"
+
+  if [ -z "$auth" ]; then
+    info ""
+    info "How does ${B}$nick${R} authenticate?"
+    info "  1) Claude account login (Pro/Max/Team/Enterprise or Console via /login)"
+    info "  2) Anthropic API key (stored in the macOS Keychain)"
+    case "$(ask "Choose [1]: ")" in
+      2) auth="apikey";;
+      ""|1) auth="login";;
+      *) die "invalid choice";;
+    esac
+  fi
+  [ $desc_set -eq 1 ] || desc=$(ask "Optional description (e.g. 'Acme Corp client'): ")
+
+  local key=""
+  [ "$auth" = "apikey" ] && key=$(key_prompt "$nick")
+
+  local cdir="$CONFIGS_DIR/$nick.$(date +%s)"
+  mkdir -p "$cdir"
+  conf_write "$nick" "$auth" "$desc" "0" "$cdir"
+  chmod 700 "$PROFILES_DIR/$nick" "$cdir"
+  [ -n "$key" ] && key_save "$nick" "$key"
+
+  info ""
+  info "${G}Created profile '${B}$nick${R}${G}'.${R} Config dir: ${D}$cdir${R}"
+  if [ "$auth" = "login" ]; then
+    if confirm "Launch Claude Code now to log in to '$nick'?"; then
+      launch "$nick"
+    else
+      info "Run '${B}$PROG $nick${R}' later; Claude Code will walk you through logging in."
+    fi
+  fi
+}
+
+cmd_list() {
+  local nicks; nicks=$(list_profiles)
+  if [ -z "$nicks" ]; then
+    info "No profiles yet. Create one with: $PROG add"
+    return 0
+  fi
+  local last; last=$(cat "$LAST_FILE" 2>/dev/null || true)
+  local n
+  for n in $nicks; do
+    print_row "" "$n" "$last"
+  done
+}
+
+print_row() { # index nick last
+  local idx="$1" n="$2" last="$3" auth desc acct mark tag
+  auth=$(conf_get "$n" AUTH); desc=$(conf_get "$n" DESCRIPTION); acct=$(account_of "$n")
+  mark=" "; [ "$n" = "$last" ] && mark="${G}*${R}"
+  if [ "$auth" = "apikey" ]; then tag="${Y}api-key${R}"; else tag="${C}login${R}  "; fi
+  [ -n "$acct" ] || { [ "$auth" = "apikey" ] && acct="-" || acct="${D}(not logged in)${R}"; }
+  if [ -n "$idx" ]; then
+    printf ' %s %s%3s)%s %-16s %s  %-34s %s%s%s\n' "$mark" "$B" "$idx" "$R" "$n" "$tag" "$acct" "$D" "$desc" "$R" >&2
+  else
+    printf '%s %-16s %s  %-34s %s%s%s\n' "$mark" "$n" "$tag" "$acct" "$D" "$desc" "$R"
+  fi
+}
+
+cmd_show() {
+  local nick="${1:-}"; [ -n "$nick" ] || die "usage: $PROG show <nick>"
+  profile_exists "$nick" || die "no such profile: $nick"
+  local cd; cd=$(config_dir_of "$nick")
+  printf 'Profile:     %s\n' "$nick"
+  printf 'Auth:        %s\n' "$(conf_get "$nick" AUTH)"
+  printf 'Account:     %s\n' "$(account_of "$nick")"
+  printf 'Description: %s\n' "$(conf_get "$nick" DESCRIPTION)"
+  printf 'Created:     %s\n' "$(conf_get "$nick" CREATED)"
+  if [ -z "$cd" ]; then
+    printf 'Config dir:  %s (built-in; CLAUDE_CONFIG_DIR left unset)\n' "$HOME/.claude"
+  else
+    printf 'Config dir:  %s\n' "$cd"
+  fi
+}
+
+cmd_remove() {
+  local nick="${1:-}"; [ -n "$nick" ] || die "usage: $PROG remove <nick>"
+  profile_exists "$nick" || die "no such profile: $nick"
+  if [ "$(conf_get "$nick" BUILTIN)" = "1" ]; then
+    confirm "Unregister built-in profile '$nick'? (~/.claude itself is NOT touched)" || exit 0
+    rm -rf "${PROFILES_DIR:?}/$nick"
+    info "Unregistered '$nick'."
+    return 0
+  fi
+  info "This deletes profile '$nick' including its login, history and settings:"
+  info "  $(config_dir_of "$nick")"
+  confirm "Really delete '$nick'?" || exit 0
+  key_delete "$nick"
+  local cdir; cdir=$(config_dir_of "$nick")
+  case "$cdir" in "$CONFIGS_DIR"/?*) rm -rf "$cdir";; esac
+  rm -rf "${PROFILES_DIR:?}/$nick"
+  [ "$(cat "$LAST_FILE" 2>/dev/null || true)" = "$nick" ] && rm -f "$LAST_FILE"
+  info "Deleted '$nick'. (Claude Code's own Keychain login entry for it, if any, is left in place;"
+  info " it is harmless, and you can delete 'Claude Code-credentials-…' items in Keychain Access.)"
+}
+
+cmd_rename() {
+  local old="${1:-}" new="${2:-}"
+  [ -n "$old" ] && [ -n "$new" ] || die "usage: $PROG rename <old> <new>"
+  profile_exists "$old" || die "no such profile: $old"
+  validate_nick "$new"
+  profile_exists "$new" && die "profile '$new' already exists"
+  # Only the nickname moves; the CLAUDE_CONFIG_DIR stays put so the login survives.
+  mv "$PROFILES_DIR/$old" "$PROFILES_DIR/$new"
+  if [ "$(conf_get "$new" AUTH)" = "apikey" ] && have_keychain; then
+    local k; k=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$old" -w 2>/dev/null || true)
+    if [ -n "$k" ]; then
+      key_save "$new" "$k" 2>/dev/null
+      security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$old" >/dev/null 2>&1 || true
+    fi
+  fi
+  [ "$(cat "$LAST_FILE" 2>/dev/null || true)" = "$old" ] && printf '%s\n' "$new" > "$LAST_FILE"
+  info "Renamed '$old' -> '$new'."
+}
+
+cmd_key() { # replace the API key of a profile
+  local nick="${1:-}"; [ -n "$nick" ] || die "usage: $PROG key <nick>"
+  profile_exists "$nick" || die "no such profile: $nick"
+  [ "$(conf_get "$nick" AUTH)" = "apikey" ] || die "profile '$nick' uses account login, not an API key"
+  key_save "$nick" "$(key_prompt "$nick")"
+}
+
+# ---------- launching ---------------------------------------------------------
+
+launch() { # profile [claude args...]
+  local nick="$1"; shift
+  profile_exists "$nick" || die "no such profile: $nick (see '$PROG list')"
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || die "'$CLAUDE_BIN' not found on PATH"
+
+  local cd auth
+  cd=$(config_dir_of "$nick"); auth=$(conf_get "$nick" AUTH)
+  printf '%s\n' "$nick" > "$LAST_FILE"
+
+  if [ -n "$cd" ]; then
+    mkdir -p "$cd"
+    export CLAUDE_CONFIG_DIR="$cd"
+  else
+    unset CLAUDE_CONFIG_DIR
+  fi
+
+  if [ "$auth" = "apikey" ]; then
+    local key; key=$(key_load "$nick")
+    [ -n "$key" ] || die "no API key stored for '$nick' (set one with: $PROG key $nick)"
+    export ANTHROPIC_API_KEY="$key"
+  else
+    # An inherited API key or token would silently override the account login.
+    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+  fi
+
+  export POLYCLAUDE_PROFILE="$nick"
+  info "${D}polyClaude → ${R}${B}$nick${R}${D}$( [ -n "$cd" ] && printf ' (%s)' "$cd" )${R}"
+  exec "$CLAUDE_BIN" "$@"
+}
+
+# ---------- interactive picker ------------------------------------------------
+
+pick_fzf() { # prints chosen nick, "+add", or nothing
+  local last; last=$(cat "$LAST_FILE" 2>/dev/null || true)
+  {
+    local n
+    # Last-used profile first, so a bare Enter relaunches it.
+    for n in $( { [ -n "$last" ] && profile_exists "$last" && printf '%s\n' "$last"; list_profiles | grep -vxF "${last:-/}"; } ); do
+      local acct desc; acct=$(account_of "$n"); desc=$(conf_get "$n" DESCRIPTION)
+      printf '%s\t%-16s %-8s %-34s %s\n' "$n" "$n" "$(conf_get "$n" AUTH)" "${acct:--}" "$desc"
+    done
+    printf '+add\t%s\n' "+ Add a new profile…"
+  } | fzf --with-nth=2.. --delimiter=$'\t' --prompt="polyClaude> " --height=~50% --reverse \
+          --header="Pick a Claude login (last used: ${last:-none})" \
+    | cut -f1
+}
+
+pick_menu() { # prints chosen nick, "+add", or nothing
+  local last; last=$(cat "$LAST_FILE" 2>/dev/null || true)
+  local nicks; nicks=$(list_profiles)
+  local i=0 n def=""
+  info ""
+  info "${B}polyClaude${R} — choose a Claude login"
+  info ""
+  for n in $nicks; do
+    i=$((i+1))
+    print_row "$i" "$n" "$last"
+    [ "$n" = "$last" ] && def="$i"
+  done
+  [ $i -gt 0 ] || info "   ${D}(no profiles yet)${R}"
+  info ""
+  info "   ${B}  a)${R} Add a new profile      ${B}q)${R} Quit"
+  info ""
+  local prompt="Select"; [ -n "$def" ] && prompt="Select [$def]"
+  local choice; choice=$(ask "$prompt: ")
+  [ -n "$choice" ] || choice="$def"
+  case "$choice" in
+    q|Q|"") return 0;;
+    a|A|+) printf '+add'; return 0;;
+  esac
+  if [ "$choice" -eq "$choice" ] 2>/dev/null && [ "$choice" -ge 1 ] && [ "$choice" -le $i ]; then
+    printf '%s' "$(printf '%s\n' $nicks | sed -n "${choice}p")"
+  elif profile_exists "$choice"; then
+    printf '%s' "$choice"
+  else
+    die "invalid selection: $choice"
+  fi
+}
+
+cmd_pick() { # [claude args...]
+  local sel
+  if command -v fzf >/dev/null 2>&1 && [ -z "${POLYCLAUDE_NO_FZF:-}" ]; then
+    sel=$(pick_fzf || true)
+  else
+    sel=$(pick_menu)
+  fi
+  case "$sel" in
+    "") exit 0;;
+    +add) cmd_add;;
+    *) launch "$sel" "$@";;
+  esac
+}
+
+# ---------- help / main -------------------------------------------------------
+
+usage() {
+  cat <<EOF
+${B}$PROG${R} $VERSION — run Claude Code with any of several saved logins
+
+${B}Usage${R}
+  $PROG                         Pick a profile from a menu and launch Claude Code
+  $PROG <nick> [claude args]    Launch Claude Code with profile <nick>
+  $PROG - [claude args]         Launch the last-used profile
+  $PROG add [nick] [--login|--api-key] [-d "description"]
+  $PROG list                    List profiles (* = last used)
+  $PROG show <nick>             Show details of a profile
+  $PROG rename <old> <new>      Rename a profile
+  $PROG remove <nick>           Delete a profile (its login, history and settings)
+  $PROG key <nick>              Replace the stored API key of an api-key profile
+  $PROG help | version
+
+Anything after the nickname is passed to claude, e.g.  $PROG acme --continue
+To pass an argument starting with '-' as the first claude arg, use: $PROG pick -- -c
+
+${B}Storage${R}
+  Profiles live in $POLY_HOME/profiles/<nick>/
+  (override with POLYCLAUDE_HOME). Each has its own CLAUDE_CONFIG_DIR, so logins
+  and settings stay fully isolated. API keys are kept in the macOS Keychain under
+  the service '$KEYCHAIN_SERVICE'. Launched sessions get POLYCLAUDE_PROFILE=<nick>.
+EOF
+}
+
+main() {
+  ensure_init
+  local cmd="${1:-}"
+  case "$cmd" in
+    "")                 cmd_pick;;
+    pick)               shift; [ "${1:-}" = "--" ] && shift; cmd_pick "$@";;
+    add|new)            shift; cmd_add "$@";;
+    list|ls)            cmd_list;;
+    show|info)          shift; cmd_show "$@";;
+    remove|rm|delete)   shift; cmd_remove "$@";;
+    rename|mv)          shift; cmd_rename "$@";;
+    key)                shift; cmd_key "$@";;
+    help|-h|--help)     usage;;
+    version|-v|--version) printf '%s %s\n' "$PROG" "$VERSION";;
+    -)                  shift; local last; last=$(cat "$LAST_FILE" 2>/dev/null || true)
+                        [ -n "$last" ] || die "no last-used profile yet"; launch "$last" "$@";;
+    -*)                 die "unknown option: $cmd (see '$PROG help')";;
+    *)                  shift; launch "$cmd" "$@";;
+  esac
+}
+
+main "$@"

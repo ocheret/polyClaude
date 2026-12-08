@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 PROG="polyClaude"
 
 POLY_HOME="${POLYCLAUDE_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/polyclaude}"
@@ -368,7 +368,8 @@ launch() { # profile [claude args...]
   fi
 
   printf '%s\n' "$nick" > "$LAST_FILE"
-  log "profile: $nick"
+  # %q keeps a directory name with spaces or newlines on one unambiguous line.
+  log "profile: $nick dir: $(printf '%q' "$PWD")"
   export POLYCLAUDE_PROFILE="$nick"
   info "${D}polyClaude → ${R}${B}$nick${R}${D}$( [ -n "$cd" ] && printf ' (%s)' "$cd" )${R}"
   exec "$CLAUDE_BIN" "$@"
@@ -463,7 +464,7 @@ ${B}Storage${R}
   (override with POLYCLAUDE_HOME). Each has its own CLAUDE_CONFIG_DIR, so logins
   and settings stay fully isolated. API keys are kept in the macOS Keychain under
   the service '$KEYCHAIN_SERVICE'. Launched sessions get POLYCLAUDE_PROFILE=<nick>.
-  Each run and the profile it launches are logged to $LOG_FILE.
+  Each run, and the profile and directory it launches in, are logged to $LOG_FILE.
 EOF
 }
 

@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 PROG="polyClaude"
 
 POLY_HOME="${POLYCLAUDE_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/polyclaude}"
@@ -18,6 +18,7 @@ case "$POLY_HOME" in /*) ;; *) POLY_HOME="$PWD/$POLY_HOME";; esac
 PROFILES_DIR="$POLY_HOME/profiles"
 CONFIGS_DIR="$POLY_HOME/configs"
 LAST_FILE="$POLY_HOME/last"
+LOG_FILE="$POLY_HOME/polyclaude.log"
 KEYCHAIN_SERVICE="polyclaude"
 CLAUDE_BIN="${POLYCLAUDE_CLAUDE_BIN:-claude}"
 
@@ -34,6 +35,11 @@ fi
 die()  { printf '%s%s:%s %s\n' "$RED" "$PROG" "$R" "$*" >&2; exit 1; }
 info() { printf '%s\n' "$*" >&2; }
 ask()  { local __v; printf '%s' "$1" >&2; { IFS= read -r __v </dev/tty; } 2>/dev/null || __v=""; printf '%s' "$__v"; }
+# Append a timestamped line to the log, tagged with the PID so the lines of one run group
+# together. Logging is best-effort and never stops the script.
+log() {
+  ( umask 077; printf '%s [%s] %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$$" "$*" >> "$LOG_FILE" ) 2>/dev/null || true
+}
 confirm() { local a; a=$(ask "$1 [y/N] "); case "$a" in y|Y|yes|YES) return 0;; *) return 1;; esac; }
 
 # ---------- profile storage ---------------------------------------------------
@@ -362,6 +368,7 @@ launch() { # profile [claude args...]
   fi
 
   printf '%s\n' "$nick" > "$LAST_FILE"
+  log "profile: $nick"
   export POLYCLAUDE_PROFILE="$nick"
   info "${D}polyClaude → ${R}${B}$nick${R}${D}$( [ -n "$cd" ] && printf ' (%s)' "$cd" )${R}"
   exec "$CLAUDE_BIN" "$@"
@@ -456,11 +463,15 @@ ${B}Storage${R}
   (override with POLYCLAUDE_HOME). Each has its own CLAUDE_CONFIG_DIR, so logins
   and settings stay fully isolated. API keys are kept in the macOS Keychain under
   the service '$KEYCHAIN_SERVICE'. Launched sessions get POLYCLAUDE_PROFILE=<nick>.
+  Each run and the profile it launches are logged to $LOG_FILE.
 EOF
 }
 
 main() {
   ensure_init
+  # %q quoting keeps each argument (even one with spaces or newlines) on one unambiguous line.
+  local qargs=""; [ $# -eq 0 ] || qargs=$(printf ' %q' "$@")
+  log "run: $PROG$qargs"
   local cmd="${1:-}"
   case "$cmd" in
     "")                 cmd_pick;;

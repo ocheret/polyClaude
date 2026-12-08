@@ -65,7 +65,21 @@ keys out of files and shell history. It does not protect them from software you 
   profiles/<nick>/profile.conf   AUTH, DESCRIPTION, BUILTIN, CONFIG_DIR, CREATED
   configs/<nick>.<id>/           the profile's CLAUDE_CONFIG_DIR
   last                           last-used profile
+  polyclaude.log                 one line per run (command + args) and per launch (profile)
 ```
+
+Log lines carry a timestamp and the process ID, so a run and the profile it launched can be
+matched up:
+
+```
+2026-12-08T14:03:22-0500 [41873] run: polyClaude
+2026-12-08T14:03:25-0500 [41873] profile: acme
+2026-12-08T15:10:02-0500 [42011] run: polyClaude work --continue
+2026-12-08T15:10:02-0500 [42011] profile: work
+```
+
+Arguments are logged as typed, so a prompt passed on the command line (e.g. `-p "..."`) ends
+up in the log. The file is created with mode 600 and is never trimmed; delete it at any time.
 
 Launched sessions have `POLYCLAUDE_PROFILE=<nick>` set, which is handy for a status line.
 
